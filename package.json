@@ -1,0 +1,19 @@
+{
+  "name": "render-cache-object-store",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local HTTP object storage for rendering cache packages: content-addressed segments, ordered manifests, dedup, crash recovery and reference-counted garbage collection.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.ts",
+    "dev": "node --watch src/index.ts",
+    "seed": "node fixtures/seed-demo.ts",
+    "test": "bash run-tests.sh",
+    "test:node": "node --test --test-reporter=spec test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "license": "MIT"
+}
