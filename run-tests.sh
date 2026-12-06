@@ -44,7 +44,9 @@ NODE_NO_WARNINGS=1 "$NODE_BIN" --test \
   test/02-progress-resume-abort.test.ts \
   test/03-publish-delete.test.ts \
   test/04-concurrency-gc-download.test.ts \
-  test/05-crash-recovery.test.ts
+  test/05-crash-recovery.test.ts \
+  test/06-byte-offset-resume.test.ts \
+  test/07-offset-crash-gc.test.ts
 TEST_RC=$?
 
 ELAPSED_S=$((SECONDS - START_SECONDS))

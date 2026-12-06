@@ -28,16 +28,47 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readSync,
   readdirSync,
   renameSync,
   statSync,
+  truncateSync,
   unlinkSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ApiError, randomId } from './util.ts';
 import { DIGEST_RE, normalizeManifest } from './digest.ts';
 
 export type UploadStatus = 'active' | 'published' | 'aborted';
+
+/**
+ * Byte-level upload progress for one manifest position. A position that is
+ * being uploaded in resumable chunks owns a part file under `parts/`; every
+ * acknowledged byte range is durable (the part file is fsynced and `offset`
+ * is committed in the same ordering) and survives a hard process kill.
+ */
+export interface PartState {
+  uploadId: string;
+  idx: number;
+  digest: string;
+  /** Highest byte offset the server has durably acknowledged. */
+  offset: number;
+  /** Total length declared by the client (Content-Length of the segment); null until declared. */
+  length: number | null;
+  updatedAt: number;
+}
+
+export interface PartDto {
+  index: number;
+  digest: string;
+  /** Durably acknowledged byte offset (resume point). */
+  offset: number;
+  length: number | null;
+  /** True once the full declared length is on disk and hash-verified. */
+  complete: boolean;
+  updatedAt: number;
+}
 
 export interface PositionDto {
   index: number;
@@ -48,6 +79,8 @@ export interface PositionDto {
   confirmedAt: number | null;
   /** True when the content-addressed segment file is currently on disk. */
   reusable: boolean;
+  /** Present while a resumable upload is in progress for this position. */
+  part: PartDto | null;
 }
 
 export interface UploadDto {
@@ -135,22 +168,38 @@ CREATE TABLE IF NOT EXISTS refs (
   ref_id    TEXT NOT NULL,
   PRIMARY KEY (digest, ref_type, ref_id)
 ) WITHOUT ROWID;
+-- Byte-offset resumable uploads: one row per in-progress position. The part
+-- file lives at parts/uploadId_idx and grows from offset 0; offset is the
+-- highest durably acknowledged byte. Rows are deleted when the position is
+-- finalised (hash-verified and confirmed) or when an abandoned session is GC'd.
+CREATE TABLE IF NOT EXISTS parts (
+  upload_id   TEXT NOT NULL,
+  idx         INTEGER NOT NULL,
+  digest      TEXT NOT NULL,
+  offset      INTEGER NOT NULL DEFAULT 0,
+  length      INTEGER,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (upload_id, idx)
+) WITHOUT ROWID;
 `;
 
 export class Store {
   readonly dataDir: string;
   readonly segmentsDir: string;
   readonly tmpDir: string;
+  readonly partsDir: string;
   private db!: DatabaseSync;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.segmentsDir = join(dataDir, 'segments');
     this.tmpDir = join(this.segmentsDir, 'tmp');
+    this.partsDir = join(dataDir, 'parts');
   }
 
   init(): void {
     mkdirSync(this.tmpDir, { recursive: true });
+    mkdirSync(this.partsDir, { recursive: true });
     // Any temp parts belong to a process that is now gone (this is a fresh
     // process opening the data directory); remove them so they never pile up.
     for (const name of safeReadDir(this.tmpDir)) {
@@ -168,6 +217,14 @@ export class Store {
     this.db
       .prepare('INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)')
       .run('schema_version', '1');
+
+    // Reconcile resumable part files with the durable offsets after a hard
+    // kill: bytes written but never acknowledged (the process died between the
+    // write/fsync and the SQLite offset commit, or mid-write) are truncated so
+    // every part file ends exactly at its committed offset. Orphan files with
+    // no parts row are leftovers of an abandoned/rolled-back session and are
+    // removed; their digests were never confirmed, so nothing reusable is lost.
+    this.reconcilePartsOnStartup();
   }
 
   close(): void {
@@ -256,9 +313,33 @@ export class Store {
       bytes: number | null;
       confirmed_at: number | null;
     }>;
+    const partRows = this.db
+      .prepare(
+        `SELECT idx, digest, offset, length, updated_at
+         FROM parts WHERE upload_id = ? ORDER BY idx`,
+      )
+      .all(row.id) as unknown as Array<{
+      idx: number;
+      digest: string;
+      offset: number;
+      length: number | null;
+      updated_at: number;
+    }>;
     const byIndex = new Map(posRows.map((p) => [p.idx, p]));
+    const partsByIndex = new Map(partRows.map((p) => [p.idx, p]));
     const positions: PositionDto[] = manifest.map((digest, index) => {
       const p = byIndex.get(index);
+      const partRow = partsByIndex.get(index);
+      const part: PartDto | null = partRow
+        ? {
+            index,
+            digest: partRow.digest,
+            offset: partRow.offset,
+            length: partRow.length,
+            complete: partRow.length !== null && partRow.offset >= partRow.length,
+            updatedAt: partRow.updated_at,
+          }
+        : null;
       return {
         index,
         digest,
@@ -267,6 +348,7 @@ export class Store {
         bytes: p?.bytes ?? null,
         confirmedAt: p?.confirmed_at ?? null,
         reusable: this.hasSegmentFile(digest),
+        part,
       };
     });
     return {
@@ -292,54 +374,65 @@ export class Store {
     index: number,
     via: 'upload' | 'reuse',
   ): PositionDto {
-    return this.tx(() => {
-      const row = this.db
-        .prepare('SELECT * FROM uploads WHERE id = ?')
-        .get(uploadId) as UploadRow | undefined;
-      if (!row) throw new ApiError(404, 'UPLOAD_NOT_FOUND', { uploadId });
-      if (row.status === 'aborted') {
-        throw new ApiError(409, 'UPLOAD_ABORTED', { uploadId });
-      }
-      if (row.status === 'published') {
-        throw new ApiError(409, 'UPLOAD_PUBLISHED', { uploadId, versionId: row.version_id });
-      }
-      const manifest = JSON.parse(row.manifest) as string[];
-      if (!Number.isInteger(index) || index < 0 || index >= manifest.length) {
-        throw new ApiError(404, 'POSITION_NOT_FOUND', { uploadId, index });
-      }
-      const digest = manifest[index];
-      if (!this.hasSegmentFile(digest)) {
-        throw new ApiError(409, 'SEGMENT_CONTENT_MISSING', {
-          uploadId,
-          index,
-          digest,
-          hint: `PUT /uploads/${uploadId}/positions/${index} with raw bytes, or PUT /segments/${digest} first`,
-        });
-      }
-      const bytes = this.segmentSize(digest);
-      const now = Date.now();
-      this.db
-        .prepare(
-          `INSERT INTO positions(upload_id, idx, digest, confirmed, via, bytes, confirmed_at)
-           VALUES (?, ?, ?, 1, ?, ?, ?)
-           ON CONFLICT(upload_id, idx) DO UPDATE SET
-             confirmed = 1, via = excluded.via, bytes = excluded.bytes,
-             confirmed_at = excluded.confirmed_at`,
-        )
-        .run(uploadId, index, digest, via, bytes, now);
-      this.db
-        .prepare('UPDATE uploads SET updated_at = ? WHERE id = ?')
-        .run(now, uploadId);
-      return {
+    return this.tx(() => this.confirmPositionInner(uploadId, index, via));
+  }
+
+  /**
+   * Confirmation logic without opening its own transaction, so callers that
+   * already hold one (e.g. finalizePart) stay inside a single atomic txn.
+   */
+  private confirmPositionInner(
+    uploadId: string,
+    index: number,
+    via: 'upload' | 'reuse',
+  ): PositionDto {
+    const row = this.db
+      .prepare('SELECT * FROM uploads WHERE id = ?')
+      .get(uploadId) as UploadRow | undefined;
+    if (!row) throw new ApiError(404, 'UPLOAD_NOT_FOUND', { uploadId });
+    if (row.status === 'aborted') {
+      throw new ApiError(409, 'UPLOAD_ABORTED', { uploadId });
+    }
+    if (row.status === 'published') {
+      throw new ApiError(409, 'UPLOAD_PUBLISHED', { uploadId, versionId: row.version_id });
+    }
+    const manifest = JSON.parse(row.manifest) as string[];
+    if (!Number.isInteger(index) || index < 0 || index >= manifest.length) {
+      throw new ApiError(404, 'POSITION_NOT_FOUND', { uploadId, index });
+    }
+    const digest = manifest[index];
+    if (!this.hasSegmentFile(digest)) {
+      throw new ApiError(409, 'SEGMENT_CONTENT_MISSING', {
+        uploadId,
         index,
         digest,
-        confirmed: true,
-        via,
-        bytes,
-        confirmedAt: now,
-        reusable: true,
-      };
-    });
+        hint: `PUT /uploads/${uploadId}/positions/${index} with raw bytes, or PUT /segments/${digest} first`,
+      });
+    }
+    const bytes = this.segmentSize(digest);
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO positions(upload_id, idx, digest, confirmed, via, bytes, confirmed_at)
+         VALUES (?, ?, ?, 1, ?, ?, ?)
+         ON CONFLICT(upload_id, idx) DO UPDATE SET
+           confirmed = 1, via = excluded.via, bytes = excluded.bytes,
+           confirmed_at = excluded.confirmed_at`,
+      )
+      .run(uploadId, index, digest, via, bytes, now);
+    this.db
+      .prepare('UPDATE uploads SET updated_at = ? WHERE id = ?')
+      .run(now, uploadId);
+    return {
+      index,
+      digest,
+      confirmed: true,
+      via,
+      bytes,
+      confirmedAt: now,
+      reusable: true,
+      part: null,
+    };
   }
 
   abortUpload(uploadId: string): { id: string; status: UploadStatus; already: boolean } {
@@ -359,6 +452,329 @@ export class Store {
       this.db.prepare("DELETE FROM refs WHERE ref_type = 'upload' AND ref_id = ?").run(uploadId);
       return { id: uploadId, status: 'aborted', already: false };
     });
+  }
+
+  // -------------------------------------------------------- resumable part files
+
+  /** Filesystem path of the durable, appendable part file for one position. */
+  partPath(uploadId: string, idx: number): string {
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(uploadId)) {
+      throw new ApiError(400, 'BAD_UPLOAD_ID', { uploadId });
+    }
+    if (!Number.isInteger(idx) || idx < 0) {
+      throw new ApiError(400, 'BAD_POSITION', { index: idx });
+    }
+    return join(this.partsDir, `${uploadId}_${idx}`);
+  }
+
+  private getPartRow(uploadId: string, idx: number) {
+    return this.db
+      .prepare('SELECT * FROM parts WHERE upload_id = ? AND idx = ?')
+      .get(uploadId, idx) as
+      | {
+          upload_id: string;
+          idx: number;
+          digest: string;
+          offset: number;
+          length: number | null;
+          updated_at: number;
+        }
+      | undefined;
+  }
+
+  /** Durable progress for one position (null when no resumable upload exists). */
+  getPart(uploadId: string, idx: number): PartState | null {
+    const row = this.getPartRow(uploadId, idx);
+    if (!row) return null;
+    return {
+      uploadId,
+      idx,
+      digest: row.digest,
+      offset: row.offset,
+      length: row.length,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  /**
+   * Validates the position for a byte-offset upload and returns the pinned
+   * digest plus the current part state. Creates the parts row lazily on the
+   * first block (with an optional declared total length), so a client can
+   * query progress via GET /uploads/:id before sending anything.
+   */
+  requireActivePosition(
+    uploadId: string,
+    idx: number,
+  ): { uploadId: string; index: number; digest: string; part: PartState | null } {
+    const upload = this.requireUpload(uploadId);
+    if (upload.status === 'aborted') {
+      throw new ApiError(409, 'UPLOAD_ABORTED', { uploadId });
+    }
+    if (upload.status === 'published') {
+      throw new ApiError(409, 'UPLOAD_PUBLISHED', { uploadId, versionId: upload.versionId });
+    }
+    if (!Number.isInteger(idx) || idx < 0 || idx >= upload.manifest.length) {
+      throw new ApiError(404, 'POSITION_NOT_FOUND', { uploadId, index: idx });
+    }
+    const digest = upload.manifest[idx];
+    const confirmed = upload.positions[idx]?.confirmed === true;
+    if (confirmed) {
+      throw new ApiError(409, 'POSITION_ALREADY_CONFIRMED', { uploadId, index: idx, digest });
+    }
+    return { uploadId, index: idx, digest, part: this.getPart(uploadId, idx) };
+  }
+
+  /**
+   * Ensures a parts row exists for the position and records the client-declared
+   * total segment length. A later declaration must agree with the first one and
+   * must not be smaller than bytes already acknowledged.
+   */
+  declarePart(
+    uploadId: string,
+    idx: number,
+    digest: string,
+    length: number | null,
+  ): PartState {
+    return this.tx(() => {
+      const existing = this.getPartRow(uploadId, idx);
+      const now = Date.now();
+      if (!existing) {
+        if (length !== null && length < 0) {
+          throw new ApiError(400, 'BAD_LENGTH', { length });
+        }
+        this.db
+          .prepare(
+            `INSERT INTO parts(upload_id, idx, digest, offset, length, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?)`,
+          )
+          .run(uploadId, idx, digest, length, now);
+      } else if (length !== null) {
+        if (existing.length !== null && existing.length !== length) {
+          throw new ApiError(409, 'LENGTH_CONFLICT', {
+            declared: existing.length,
+            requested: length,
+          });
+        }
+        if (length < existing.offset) {
+          throw new ApiError(409, 'LENGTH_BELOW_OFFSET', { length, offset: existing.offset });
+        }
+        this.db.prepare('UPDATE parts SET length = ?, updated_at = ? WHERE upload_id = ? AND idx = ?').run(
+          length,
+          now,
+          uploadId,
+          idx,
+        );
+      }
+      return this.getPart(uploadId, idx)!;
+    });
+  }
+
+  /**
+   * Durably acknowledges that `newOffset` bytes of the part file are on disk.
+   * Called only after the appended bytes have been fsynced, so on restart the
+   * part file is always at least this long. The upload timestamp moves too.
+   */
+  commitPartOffset(uploadId: string, idx: number, newOffset: number): PartState {
+    return this.tx(() => {
+      const row = this.getPartRow(uploadId, idx);
+      if (!row) throw new ApiError(404, 'PART_NOT_FOUND', { uploadId, index: idx });
+      if (newOffset < row.offset) {
+        throw new ApiError(409, 'OFFSET_REGRESSED', {
+          acknowledged: row.offset,
+          requested: newOffset,
+        });
+      }
+      const now = Date.now();
+      this.db
+        .prepare('UPDATE parts SET offset = ?, updated_at = ? WHERE upload_id = ? AND idx = ?')
+        .run(newOffset, now, uploadId, idx);
+      this.db.prepare('UPDATE uploads SET updated_at = ? WHERE id = ?').run(now, uploadId);
+      return this.getPart(uploadId, idx)!;
+    });
+  }
+
+  /**
+   * Verifies the full part file against the manifest-pinned digest, places it
+   * as the content-addressed segment and confirms the position — all gated by
+   * one SQLite transaction for the state change. The part file is removed only
+   * after the segment is durably in place. Half-finished parts never reach the
+   * content store, so they can never be published or reused.
+   */
+  finalizePart(uploadId: string, idx: number): PositionDto {
+    return this.tx(() => {
+      const target = this.requireActivePosition(uploadId, idx);
+      const row = this.getPartRow(uploadId, idx);
+      if (!row) {
+        throw new ApiError(409, 'PART_NOT_FOUND', {
+          uploadId,
+          index: idx,
+          hint: 'upload bytes with PATCH first, or PUT the whole segment',
+        });
+      }
+      if (row.length === null) {
+        throw new ApiError(409, 'PART_LENGTH_UNDECLARED', {
+          uploadId,
+          index: idx,
+          offset: row.offset,
+          hint: 'send Content-Length header on the final PATCH, or POST .../complete',
+        });
+      }
+      const partFile = this.partPath(uploadId, idx);
+      let size = 0;
+      if (row.length === 0) {
+        // A zero-length segment never needed a physical part file; create an
+        // empty one so the generic hash/place path below works unchanged.
+        if (!existsSync(partFile)) {
+          const fd = openSync(partFile, 'w');
+          closeSync(fd);
+        }
+      }
+      try {
+        size = statSync(partFile).size;
+      } catch {
+        throw new ApiError(409, 'PART_DATA_MISSING', { uploadId, index: idx });
+      }
+      if (size < row.length || row.offset < row.length) {
+        throw new ApiError(409, 'PART_INCOMPLETE', {
+          uploadId,
+          index: idx,
+          offset: row.offset,
+          length: row.length,
+          onDisk: size,
+        });
+      }
+      const actual = hashFile(partFile);
+      if (actual !== target.digest) {
+        throw new ApiError(422, 'DIGEST_MISMATCH', { expected: target.digest, actual });
+      }
+      // placeSegment fsyncs and atomically renames into the content store.
+      this.placeSegment(target.digest, partFile);
+      const confirmed = this.confirmPositionInner(uploadId, idx, 'upload');
+      // The position is confirmed; the resumable part has served its purpose.
+      this.db.prepare('DELETE FROM parts WHERE upload_id = ? AND idx = ?').run(uploadId, idx);
+      try {
+        unlinkSync(partFile);
+      } catch {
+        /* already gone */
+      }
+      return confirmed;
+    });
+  }
+
+  /** Discards the resumable progress for one unconfirmed position. */
+  discardPart(uploadId: string, idx: number): { discarded: boolean } {
+    return this.tx(() => {
+      const row = this.getPartRow(uploadId, idx);
+      if (!row) return { discarded: false };
+      this.db.prepare('DELETE FROM parts WHERE upload_id = ? AND idx = ?').run(uploadId, idx);
+      try {
+        unlinkSync(this.partPath(uploadId, idx));
+      } catch {
+        /* already gone */
+      }
+      return { discarded: true };
+    });
+  }
+
+  /** All resumable parts, joined with the owning upload's status. */
+  listPartsWithStatus(): Array<PartState & { uploadStatus: UploadStatus }> {
+    const rows = this.db
+      .prepare(
+        `SELECT p.upload_id AS upload_id, p.idx AS idx, p.digest AS digest,
+                p.offset AS offset, p.length AS length, p.updated_at AS updated_at,
+                u.status AS upload_status
+         FROM parts p JOIN uploads u ON u.id = p.upload_id`,
+      )
+      .all() as unknown as Array<{
+      upload_id: string;
+      idx: number;
+      digest: string;
+      offset: number;
+      length: number | null;
+      updated_at: number;
+      upload_status: UploadStatus;
+    }>;
+    return rows.map((r) => ({
+      uploadId: r.upload_id,
+      idx: r.idx,
+      digest: r.digest,
+      offset: r.offset,
+      length: r.length,
+      updatedAt: r.updated_at,
+      uploadStatus: r.upload_status,
+    }));
+  }
+
+  /** All part file names currently on disk under parts/. */
+  listPartFiles(): string[] {
+    return safeReadDir(this.partsDir)
+      .filter((name) => /^[A-Za-z0-9_-]+_\d+$/.test(name))
+      .sort();
+  }
+
+  removePartFile(uploadId: string, idx: number): number {
+    const p = this.partPath(uploadId, idx);
+    let size = 0;
+    try {
+      size = statSync(p).size;
+    } catch {
+      return 0;
+    }
+    unlinkSync(p);
+    return size;
+  }
+
+  /** Size of a part file without removing it (0 when absent). */
+  partFileSize(uploadId: string, idx: number): number {
+    try {
+      return statSync(this.partPath(uploadId, idx)).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  deletePartRow(uploadId: string, idx: number): void {
+    this.db.prepare('DELETE FROM parts WHERE upload_id = ? AND idx = ?').run(uploadId, idx);
+  }
+
+  /**
+   * Startup reconciliation (see init). Each on-disk part file is matched to a
+   * durable parts row; files are truncated back to the acknowledged offset and
+   * orphan files are removed.
+   */
+  private reconcilePartsOnStartup(): void {
+    const onDisk = this.listPartFiles();
+    const known = new Set(
+      this.db
+        .prepare('SELECT upload_id, idx FROM parts')
+        .all()
+        .map((r: unknown) => {
+          const row = r as { upload_id: string; idx: number };
+          return `${row.upload_id}_${row.idx}`;
+        }),
+    );
+    for (const name of onDisk) {
+      const path = join(this.partsDir, name);
+      if (!known.has(name)) {
+        try {
+          unlinkSync(path);
+        } catch {
+          /* best effort */
+        }
+        continue;
+      }
+      const sep = name.lastIndexOf('_');
+      const uploadId = name.slice(0, sep);
+      const idx = Number(name.slice(sep + 1));
+      const row = this.getPartRow(uploadId, idx);
+      if (!row) continue;
+      try {
+        const size = statSync(path).size;
+        if (size > row.offset) truncateSync(path, row.offset);
+      } catch {
+        /* file vanished */
+      }
+    }
   }
 
   // ------------------------------------------------------------------- publish
@@ -561,6 +977,7 @@ export class Store {
     versions: { live: number; deleted: number };
     uploads: { active: number; published: number; aborted: number };
     segments: { files: number; bytes: number };
+    parts: { files: number; bytes: number; active: number };
     downloadLeases: number;
   } {
     const vLive = (this.db
@@ -585,11 +1002,32 @@ export class Store {
         /* vanished concurrently */
       }
     }
+
+    const partRows = this.db
+      .prepare(
+        `SELECT p.upload_id AS upload_id, p.idx AS idx, u.status AS upload_status
+         FROM parts p JOIN uploads u ON u.id = p.upload_id`,
+      )
+      .all() as unknown as Array<{ upload_id: string; idx: number; upload_status: UploadStatus }>;
+    let partFiles = 0;
+    let partBytes = 0;
+    let activeParts = 0;
+    for (const row of partRows) {
+      if (row.upload_status === 'active') activeParts += 1;
+      try {
+        partBytes += statSync(this.partPath(row.upload_id, row.idx)).size;
+        partFiles += 1;
+      } catch {
+        /* part file missing; row still counted via activeParts */
+      }
+    }
+
     return {
       dataDir: this.dataDir,
       versions: { live: vLive, deleted: vDel },
       uploads: uCount,
       segments: { files, bytes },
+      parts: { files: partFiles, bytes: partBytes, active: activeParts },
       downloadLeases: leaseCount,
     };
   }
@@ -600,6 +1038,23 @@ function safeReadDir(dir: string): string[] {
     return readdirSync(dir);
   } catch {
     return [];
+  }
+}
+
+/** SHA-256 of a complete file, streamed in fixed-size chunks. */
+function hashFile(path: string): string {
+  const fd = openSync(path, 'r');
+  try {
+    const hash = createHash('sha256');
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
   }
 }
 

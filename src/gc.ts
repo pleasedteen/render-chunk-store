@@ -27,6 +27,12 @@ export interface GcRemovedItem {
   bytes: number;
 }
 
+export interface GcRemovedPart {
+  uploadId: string;
+  index: number;
+  bytes: number;
+}
+
 export interface GcResult {
   ok: true;
   dryRun: boolean;
@@ -34,6 +40,10 @@ export interface GcResult {
   removedCount: number;
   freedBytes: number;
   removed: GcRemovedItem[];
+  /** Resumable part files reclaimed because their session was abandoned. */
+  partsRemovedCount: number;
+  partsFreedBytes: number;
+  partsRemoved: GcRemovedPart[];
   durationMs: number;
   finishedAt: number;
 }
@@ -117,6 +127,44 @@ export async function runGc(
     }
   }
 
+  // Reclaim resumable half-finished parts. A part is retained only while its
+  // owning session is still active: its acknowledged prefix must stay
+  // resumable. Parts of aborted/published sessions and orphan files on disk
+  // (a process died before their first durable commit) are swept away. Their
+  // digests were never confirmed, so they are neither published nor reusable.
+  const partsRemoved: GcRemovedPart[] = [];
+  let partsFreedBytes = 0;
+  const partRows = store.listPartsWithStatus();
+  const activePartKeys = new Set(
+    partRows.filter((p) => p.uploadStatus === 'active').map((p) => `${p.uploadId}_${p.idx}`),
+  );
+
+  // Candidate (uploadId, idx) pairs: non-active DB rows plus orphan files.
+  const candidates = new Map<string, { uploadId: string; idx: number }>();
+  for (const part of partRows) {
+    if (part.uploadStatus !== 'active') {
+      candidates.set(`${part.uploadId}_${part.idx}`, { uploadId: part.uploadId, idx: part.idx });
+    }
+  }
+  for (const name of store.listPartFiles()) {
+    if (activePartKeys.has(name) || candidates.has(name)) continue;
+    const sep = name.lastIndexOf('_');
+    const uploadId = name.slice(0, sep);
+    const idx = Number(name.slice(sep + 1));
+    if (Number.isInteger(idx)) candidates.set(name, { uploadId, idx });
+  }
+
+  for (const { uploadId, idx } of candidates.values()) {
+    await yieldToEventLoop();
+    const size = store.partFileSize(uploadId, idx);
+    if (!dryRun) {
+      store.removePartFile(uploadId, idx);
+      store.deletePartRow(uploadId, idx);
+    }
+    partsRemoved.push({ uploadId, index: idx, bytes: size });
+    partsFreedBytes += size;
+  }
+
   return {
     ok: true,
     dryRun,
@@ -124,6 +172,9 @@ export async function runGc(
     removedCount: removed.length,
     freedBytes,
     removed,
+    partsRemovedCount: partsRemoved.length,
+    partsFreedBytes,
+    partsRemoved,
     durationMs: Date.now() - started,
     finishedAt: Date.now(),
   };

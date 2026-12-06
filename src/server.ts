@@ -5,14 +5,14 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, openSync, writeSync, fsyncSync, closeSync, ftruncateSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-import type { Store, VersionDto } from './store.ts';
+import type { PartState, Store, VersionDto } from './store.ts';
 import type { FaultConfig } from './faults.ts';
 import { forceKill } from './faults.ts';
 import { DownloadLeases, runGc, type GcResult } from './gc.ts';
@@ -51,7 +51,35 @@ function compileRoute(method: string, pattern: string, handler: RouteHandler): C
   return { method, regex: new RegExp(`^${source}/?$`), keys, handler };
 }
 
+/**
+ * Process-local, per-position serialiser. Node's SQLite calls and the part
+ * file writes are synchronous inside a handler, but two concurrent HTTP
+ * requests can interleave at await points. This lock makes the
+ * validate-offset → append → fsync → commit sequence for one position atomic,
+ * so two PATCHes at the same offset cannot both append (no duplication) and a
+ * stale writer cannot overwrite a newer prefix. Retries at an already
+ * acknowledged offset short-circuit without touching the file.
+ */
+class PositionLocks {
+  private readonly chains = new Map<string, Promise<unknown>>();
+
+  async withLock<T>(uploadId: string, idx: number, fn: () => Promise<T>): Promise<T> {
+    const key = `${uploadId}#${idx}`;
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    // The tail for this key resolves once both the previous holder and the
+    // current operation have finished; it is deleted when it settles.
+    const tail = prev.then(fn, fn);
+    this.chains.set(key, tail);
+    try {
+      return await tail;
+    } finally {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    }
+  }
+}
+
 export function createApp(deps: AppDeps): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const positionLocks = new PositionLocks();
   const routes: CompiledRoute[] = [
     compileRoute('GET', '/health', handleHealth),
     compileRoute('GET', '/', handleRoot),
@@ -66,6 +94,17 @@ export function createApp(deps: AppDeps): (req: IncomingMessage, res: ServerResp
     compileRoute('PUT', '/segments/:digest', handlePutSegment),
     compileRoute('PUT', '/uploads/:uid/positions/:idx', handlePutPosition),
     compileRoute('POST', '/uploads/:uid/positions/:idx/confirm', handleConfirmPosition),
+
+    // Byte-offset resumable uploads for one position
+    compileRoute('PATCH', '/uploads/:uid/positions/:idx/blocks', (ctx) =>
+      handlePatchBlock(ctx, positionLocks),
+    ),
+    compileRoute('POST', '/uploads/:uid/positions/:idx/complete', (ctx) =>
+      handleCompletePart(ctx, positionLocks),
+    ),
+    compileRoute('DELETE', '/uploads/:uid/positions/:idx/part', (ctx) =>
+      handleDiscardPart(ctx, positionLocks),
+    ),
 
     // Publish (idempotent per session)
     compileRoute('POST', '/uploads/:uid/publish', handlePublish),
@@ -134,6 +173,9 @@ async function handleRoot(ctx: Ctx): Promise<void> {
       'GET  /uploads/:uid',
       'POST /uploads/:uid/positions/:idx/confirm',
       'PUT  /uploads/:uid/positions/:idx',
+      'PATCH /uploads/:uid/positions/:idx/blocks',
+      'POST /uploads/:uid/positions/:idx/complete',
+      'DELETE /uploads/:uid/positions/:idx/part',
       'PUT  /segments/:digest',
       'POST /uploads/:uid/publish',
       'POST /uploads/:uid/abort',
@@ -250,6 +292,8 @@ async function handlePutPosition(ctx: Ctx): Promise<void> {
   await streamVerified(ctx.req, tmpPath, expected);
   ctx.store.placeSegment(expected, tmpPath);
   const pos = ctx.store.confirmPosition(uid, index, 'upload');
+  // A whole-segment upload supersedes any half-finished resumable part.
+  ctx.store.discardPart(uid, index);
 
   if (ctx.faults.confirmCrash === `${uid}:${index}`) {
     forceKill(`confirm ${uid} position ${index} committed`);
@@ -282,11 +326,317 @@ async function handleConfirmPosition(ctx: Ctx): Promise<void> {
     }
   }
   const pos = ctx.store.confirmPosition(uid, index, 'reuse');
+  // Reuse confirmation supersedes any half-finished resumable part.
+  ctx.store.discardPart(uid, index);
 
   if (ctx.faults.confirmCrash === `${uid}:${index}`) {
     forceKill(`confirm-reuse ${uid} position ${index} committed`);
   }
   sendJson(ctx.res, 200, { ok: true, uploadId: uid, ...pos });
+}
+
+// ------------------------------------------------------- byte-offset resumable
+
+/** Parse a non-negative integer header, returning null when absent. */
+function headerInt(req: IncomingMessage, name: string): number | null {
+  const raw = req.headers[name.toLowerCase()];
+  if (raw === undefined) return null;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (value === undefined) return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new ApiError(400, 'BAD_HEADER', { header: name, value: String(value).slice(0, 40) });
+  }
+  return n;
+}
+
+/**
+ * Resumable block upload:
+ *   PATCH /uploads/:uid/positions/:idx/blocks
+ *   Content-Range: bytes <offset>-<offset+len-1>/<total|* >
+ *   (or the simpler X-Upload-Offset / X-Upload-Length headers)
+ *
+ * The block is appended only when it starts exactly at the acknowledged
+ * offset. Re-POSTing a block whose end is already acknowledged is an
+ * idempotent no-op (response lost / retry after reconnect), including the
+ * final block. Concurrent submissions at the same offset are serialised by
+ * the position lock, so bytes are never appended twice and one request can
+ * never overwrite another's prefix.
+ */
+async function handlePatchBlock(ctx: Ctx, locks: PositionLocks): Promise<void> {
+  const { uid, idx: idxRaw } = ctx.params;
+  const index = Number(idxRaw);
+  if (!Number.isInteger(index) || index < 0) {
+    throw new ApiError(404, 'POSITION_NOT_FOUND', { uploadId: uid, index: idxRaw });
+  }
+
+  const parsedRange = parseContentRange(ctx.req);
+  const headerOffset = headerInt(ctx.req, 'x-upload-offset');
+  const headerLength = headerInt(ctx.req, 'x-upload-length');
+  const offset = parsedRange?.offset ?? headerOffset;
+  if (offset === null) {
+    throw new ApiError(400, 'OFFSET_REQUIRED', {
+      hint: 'send Content-Range: bytes <start>-<end>/<total|*> or X-Upload-Offset',
+    });
+  }
+  const declaredLength = parsedRange?.total ?? headerLength;
+
+  await locks.withLock(uid, index, async () => {
+    const upload = ctx.store.requireUpload(uid);
+    if (upload.status === 'aborted') {
+      throw new ApiError(409, 'UPLOAD_ABORTED', { uploadId: uid });
+    }
+    if (upload.status === 'published') {
+      throw new ApiError(409, 'UPLOAD_PUBLISHED', { uploadId: uid, versionId: upload.versionId });
+    }
+    if (index >= upload.total) {
+      throw new ApiError(404, 'POSITION_NOT_FOUND', { uploadId: uid, index });
+    }
+    const digest = upload.manifest[index];
+
+    // Read the whole block body once; its length decides between an idempotent
+    // retry (already inside the acknowledged prefix) and a real append.
+    const block = await readRawBody(ctx.req);
+    const blockEnd = offset + block.length;
+
+    // The Content-Range span must describe the body that actually arrived
+    // (a zero-length block is conventionally sent as start == start).
+    if (parsedRange && block.length > 0 && parsedRange.end !== blockEnd - 1) {
+      throw new ApiError(400, 'RANGE_BODY_MISMATCH', {
+        headerEnd: parsedRange.end,
+        bodyEnd: blockEnd - 1,
+        bodyBytes: block.length,
+      });
+    }
+    if (parsedRange && parsedRange.total !== null && blockEnd > parsedRange.total) {
+      throw new ApiError(413, 'BLOCK_EXCEEDS_LENGTH', {
+        length: parsedRange.total,
+        attempted: blockEnd,
+      });
+    }
+
+    // A lost response on the final block (or an explicit complete) leaves the
+    // position confirmed and the part row gone. A retry of that exact last
+    // block is an idempotent acknowledgement of committed work — never a new
+    // append — while any other write to a confirmed position is a conflict.
+    if (upload.positions[index]?.confirmed) {
+      const bytes = upload.positions[index].bytes;
+      // A retry whose block ends exactly at the confirmed segment size (e.g.
+      // the last block re-sent after a lost response) is acknowledged without
+      // touching any bytes. Blocks beyond the segment or starting past it are
+      // conflicts; no new write can target a confirmed position.
+      if (bytes !== null && blockEnd === bytes && offset >= 0 && offset < bytes) {
+        sendJson(ctx.res, 200, {
+          ok: true,
+          uploadId: uid,
+          index,
+          digest,
+          offset: bytes,
+          length: bytes,
+          complete: true,
+          reused: true,
+          position: upload.positions[index],
+        });
+        return;
+      }
+      throw new ApiError(409, 'POSITION_ALREADY_CONFIRMED', { uploadId: uid, index, digest });
+    }
+
+    const target = ctx.store.requireActivePosition(uid, index);
+    let part: PartState | null = target.part;
+    if (part === null) {
+      part = ctx.store.declarePart(uid, index, digest, declaredLength);
+    } else if (declaredLength !== null) {
+      part = ctx.store.declarePart(uid, index, digest, declaredLength);
+    }
+
+    const acknowledged = part.offset;
+    const partFile = ctx.store.partPath(uid, index);
+
+    // Idempotent retry: the entire block range is already acknowledged. This
+    // covers a lost response on any block, the last block included — no bytes
+    // are written and the stored prefix is untouched. A zero-length segment
+    // declared complete (length 0, empty body) is caught here too and
+    // finalised below.
+    if (blockEnd <= acknowledged && !(block.length === 0 && part.length === 0)) {
+      const current = ctx.store.getPart(uid, index)!;
+      const complete = current.length !== null && current.offset >= current.length;
+      sendJson(ctx.res, 200, {
+        ok: true,
+        uploadId: uid,
+        index,
+        digest,
+        offset: current.offset,
+        length: current.length,
+        complete,
+        reused: true,
+      });
+      return;
+    }
+
+    // A block that starts before the resume point but extends past it is
+    // ambiguous (its leading bytes are history); require a resume at exactly
+    // the acknowledged offset rather than guessing a splice.
+    if (offset !== acknowledged) {
+      throw new ApiError(409, 'OFFSET_MISMATCH', {
+        uploadId: uid,
+        index,
+        expected: acknowledged,
+        received: offset,
+        hint: `resume from byte ${acknowledged}`,
+      });
+    }
+
+    if (part.length !== null && blockEnd > part.length) {
+      throw new ApiError(413, 'BLOCK_EXCEEDS_LENGTH', {
+        uploadId: uid,
+        index,
+        length: part.length,
+        attempted: blockEnd,
+      });
+    }
+
+    // Durable append: write → fsync → commit the new offset. On a hard kill
+    // anywhere afterwards the bytes are either both present and committed, or
+    // the startup reconciliation truncates the unacknowledged tail. An empty
+    // block (zero-length segment) has nothing to write, but still needs a
+    // committed parts row so finalisation can hash-verify and confirm it.
+    if (block.length > 0) {
+      let fd: number;
+      try {
+        fd = openSync(partFile, 'a');
+      } catch {
+        // First block: ensure the directory exists and create the file.
+        fd = openSync(partFile, 'w');
+      }
+      try {
+        let written = 0;
+        while (written < block.length) {
+          written += writeSync(fd, block, written, block.length - written, null);
+        }
+        fsyncSync(fd);
+      } catch (err) {
+        try {
+          ftruncateSync(fd, acknowledged);
+        } catch {
+          /* best effort */
+        }
+        throw err;
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    const updated = ctx.store.commitPartOffset(uid, index, blockEnd);
+
+    // Fault fixture: the offset is durable now, but the response is lost to a
+    // real SIGKILL. The client reconnects, queries the offset and retries.
+    if (ctx.faults.blockCrash === `${uid}:${index}`) {
+      forceKill(`block ack ${uid} position ${index} offset ${blockEnd} committed`);
+    }
+
+    const autoComplete = updated.length !== null && updated.offset >= updated.length;
+    let position = null;
+    if (autoComplete) {
+      // Hash-verify the whole segment against the manifest pin and confirm.
+      position = ctx.store.finalizePart(uid, index);
+    }
+
+    sendJson(ctx.res, 200, {
+      ok: true,
+      uploadId: uid,
+      index,
+      digest,
+      offset: updated.offset,
+      length: updated.length,
+      complete: autoComplete,
+      reused: false,
+      ...(position ? { position } : {}),
+    });
+  });
+}
+
+/**
+ * Explicit completion for clients that did not know the total length up
+ * front (Content-Range used "*"). The body {"length": n} declares it now; the
+ * server hash-verifies the full part and confirms the position.
+ */
+async function handleCompletePart(ctx: Ctx, locks: PositionLocks): Promise<void> {
+  const { uid, idx: idxRaw } = ctx.params;
+  const index = Number(idxRaw);
+  const body = (await readJsonBody(ctx.req)) as { length?: unknown } | undefined;
+  const length =
+    body && typeof body.length === 'number' && Number.isInteger(body.length) && body.length >= 0
+      ? body.length
+      : null;
+
+  await locks.withLock(uid, index, () => {
+    const upload = ctx.store.requireUpload(uid);
+    // Idempotent complete: a lost response after the confirming txn leaves the
+    // position confirmed; replay the committed state instead of erroring.
+    if (upload.positions[index]?.confirmed) {
+      sendJson(ctx.res, 200, { ok: true, uploadId: uid, ...upload.positions[index] });
+      return Promise.resolve();
+    }
+    const target = ctx.store.requireActivePosition(uid, index);
+    if (length !== null) {
+      ctx.store.declarePart(uid, index, target.digest, length);
+    }
+    const position = ctx.store.finalizePart(uid, index);
+    if (ctx.faults.confirmCrash === `${uid}:${index}`) {
+      forceKill(`complete ${uid} position ${index} committed`);
+    }
+    sendJson(ctx.res, 200, { ok: true, uploadId: uid, ...position });
+    return Promise.resolve();
+  });
+}
+
+/** Abandons the resumable half-finished part for one position. */
+async function handleDiscardPart(ctx: Ctx, locks: PositionLocks): Promise<void> {
+  const { uid, idx: idxRaw } = ctx.params;
+  const index = Number(idxRaw);
+  await locks.withLock(uid, index, () => {
+    // 404/409 validation (unknown session/position, inactive upload).
+    ctx.store.requireActivePosition(uid, index);
+    const result = ctx.store.discardPart(uid, index);
+    sendJson(ctx.res, 200, { ok: true, uploadId: uid, index, ...result });
+    return Promise.resolve();
+  });
+}
+
+/** Parses `Content-Range: bytes <start>-<end>/<total|*>` into numbers. */
+function parseContentRange(req: IncomingMessage): { offset: number; end: number; total: number | null } | null {
+  const raw = req.headers['content-range'];
+  if (raw === undefined) return null;
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/.exec(value ?? '');
+  if (!m) {
+    throw new ApiError(400, 'BAD_CONTENT_RANGE', { header: String(value).slice(0, 60) });
+  }
+  const offset = Number(m[1]);
+  const end = Number(m[2]);
+  const total = m[3] === '*' ? null : Number(m[3]);
+  // A zero-length body is conventionally sent as start == end (e.g. 0-0/0);
+  // every non-empty range must satisfy start <= end.
+  if (end < offset) {
+    throw new ApiError(400, 'BAD_CONTENT_RANGE', { header: String(value).slice(0, 60) });
+  }
+  return { offset, end, total };
+}
+
+/** Collects a raw request body into one Buffer with a generous cap. */
+async function readRawBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024 * 1024): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    size += buf.length;
+    if (size > maxBytes) {
+      throw new ApiError(413, 'BODY_TOO_LARGE', { maxBytes });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
 }
 
 async function handleGc(ctx: Ctx): Promise<void> {

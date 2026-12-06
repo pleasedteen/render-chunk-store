@@ -21,10 +21,10 @@ run the server or the tests.
 ./run-tests.sh        # or: npm test
 ```
 
-Runs 15 `node:test` cases across 5 suites, each spawning the real server
+Runs 27 `node:test` cases across 7 suites, each spawning the real server
 process on an ephemeral port with a private data directory, and prints a
 readable ✓/✖ report plus the elapsed time. In this environment the whole run
-takes **~13 s** (budget 80 s). Exit code is non-zero if any test fails.
+takes **~14 s** (budget 80 s). Exit code is non-zero if any test fails.
 
 The suites cover exactly the required scenarios:
 
@@ -35,6 +35,8 @@ The suites cover exactly the required scenarios:
 | `test/03-publish-delete.test.ts` | Publish idempotency on retry (sequential **and concurrent**); stable original version id; download aliases; delete → `410` for new downloads; idempotent delete; shared-segment retention; tombstone survives restart |
 | `test/04-concurrency-gc-download.test.ts` | **Slow download ∥ GC** reclaims unrelated segments while the download completes byte-exact; **delete during download + GC** protected by a download lease, headers-sent download finishes; **GC sweep ∥ concurrent upload/publish/download**; dry-run |
 | `test/05-crash-recovery.test.ts` | **SIGKILL during confirmation**, **during publish** (retry returns the original persisted version id), and **during GC** (re-trigger after restart completes remaining cleanup) |
+| `test/06-byte-offset-resume.test.ts` | **Byte-offset block upload & progress query**; resume after a broken connection; wrong-offset rejection (prefix never overwritten); **same-block retry incl. the last block is idempotent**; **concurrent same-offset PATCHes append exactly once**; hash-mismatch parts stay unpublished; half-finished parts are not reusable; whole-segment PUT + cross-session digest reuse; `X-Upload-Offset` header variant |
+| `test/07-offset-crash-gc.test.ts` | **SIGKILL after a block ack → restart resumes at the committed offset**; unacknowledged tails truncated on startup; **GC reclaims abandoned-session half-finished parts while preserving active sessions' acknowledged prefixes**; orphan part-file sweep |
 
 A strict typecheck is available with `npm run typecheck`
 (`typescript` + `@types/node` are installed as dev tooling in this workspace;
@@ -58,16 +60,20 @@ Configuration via environment variables:
 | --- | --- | --- |
 | `HOST` | `127.0.0.1` | Bind address (use `0.0.0.0` to expose on the network) |
 | `PORT` | `8080` | TCP port; `0` = OS-assigned (the actual port is printed in the `STORAGE_READY` log line) |
-| `DATA_DIR` | `./data` | Directory for `state.sqlite` and `segments/` |
+| `DATA_DIR` | `./data` | Directory for `state.sqlite`, `segments/` and `parts/` |
 | `FAULT_CRASH_ON_CONFIRM` | — | Fixture: `uploadId:index` — SIGKILL after that position's confirmation commits |
+| `FAULT_CRASH_ON_BLOCK` | — | Fixture: `uploadId:index` — SIGKILL after one resumable block's offset commits (response lost) |
 | `FAULT_CRASH_ON_PUBLISH` | — | Fixture: `uploadId` — SIGKILL after the publish transaction commits |
 | `FAULT_GC_CRASH_AFTER` | — | Fixture: kill after N segment unlinks in a GC run |
 | `DOWNLOAD_THROTTLE_MS` | `0` | Fixture: delay per 64 KiB download chunk (slow-download tests) |
 | `GC_STEP_DELAY_MS` | `0` | Fixture: delay before each GC candidate (widens the sweep window) |
 
 On startup the server creates the data layout and removes leftover temp parts
-from any process that died previously. It handles `SIGTERM`/`SIGINT` with a
-graceful close; crash tests use real `SIGKILL`.
+from any process that died previously. It also **reconciles resumable part
+files**: each `parts/<uploadId>_<index>` is truncated back to its durably
+acknowledged offset (dropping bytes a killed writer never committed) and
+orphan files with no `parts` row are deleted. It handles `SIGTERM`/`SIGINT`
+with a graceful close; crash tests use real `SIGKILL`.
 
 ### Local data fixture
 
@@ -82,10 +88,12 @@ The seeded `./data` in this repository is a ready-to-use local dataset:
 
 ```
 data/
-  state.sqlite            # versions, uploads, positions, reference edges (SQLite, durable txns)
+  state.sqlite            # versions, uploads, positions, parts, reference edges (SQLite, durable txns)
   segments/
-    <sha256-hex>          # one content file per unique segment
-    tmp/                  # in-flight upload parts (cleaned on startup)
+    <sha256-hex>          # one content file per unique segment (only full, verified segments)
+    tmp/                  # in-flight whole-segment upload parts (cleaned on startup)
+  parts/
+    <uploadId>_<index>    # resumable byte-offset part files (one per in-progress position)
 ```
 
 ---
@@ -112,9 +120,12 @@ Common status codes: `200/201` success · `400` bad manifest/digest/JSON ·
 ```
 POST /uploads {manifest:[d0,d1,…]}        create ordered session (positions pinned)
         │
-        ├── PUT  /uploads/:uid/positions/:i      upload raw bytes (hash-checked) + confirm
-        ├── PUT  /segments/:digest               upload content-addressed bytes only
-        └── POST /uploads/:uid/positions/:i/confirm   confirm by digest reuse (no body)
+        ├── PATCH  /uploads/:uid/positions/:i/blocks   byte-offset resumable blocks
+        │        GET    /uploads/:uid                   query acknowledged offset
+        │        POST   /uploads/:uid/positions/:i/complete   hash-verify + confirm
+        ├── PUT    /uploads/:uid/positions/:i          whole-segment upload (hash-checked) + confirm
+        ├── PUT    /segments/:digest                   upload content-addressed bytes only
+        └── POST   /uploads/:uid/positions/:i/confirm   confirm by digest reuse (no body)
         │         … positions may be confirmed in ANY order, repeatedly / resumably
         ▼
 POST /uploads/:uid/publish                all positions confirmed → version id (idempotent)
@@ -123,8 +134,8 @@ POST /uploads/:uid/publish                all positions confirmed → version id
         ├── GET    /versions/:vid          metadata
         └── DELETE /versions/:vid          tombstone + drop version refs (in-flight downloads survive)
         │
-POST /gc                                  actively reclaim unreferenced segment files
-GET  /stats                               storage / root / lease counters
+POST /gc                                  actively reclaim unreferenced segments + abandoned parts
+GET  /stats                               storage / root / lease / part counters
 ```
 
 ### 3.1 Health and introspection
@@ -222,6 +233,62 @@ HTTP response is sent, and segment bytes are fsynced and atomically renamed
 into `segments/<digest>` first. A SIGKILL at any later point leaves all
 already-confirmed positions resumable.
 
+### 3.3.1 Byte-offset resumable uploads (PATCH blocks)
+
+For large or flaky links a position can be uploaded one byte range at a time.
+The server tracks one durable **acknowledged offset** per position; the client
+can query it at any moment and continue from exactly that point.
+
+**Append a block** — `PATCH /uploads/:uid/positions/:idx/blocks` with the
+block bytes, using either an RFC-style header:
+
+```bash
+curl -s -X PATCH http://127.0.0.1:8080/uploads/up_x/positions/0/blocks \
+  -H 'content-type: application/octet-stream' \
+  -H 'content-range: bytes 0-2999/10000' \
+  --data-binary @block-0.bin
+# {"ok":true,"offset":3000,"length":10000,"complete":false,"reused":false,…}
+```
+
+or the equivalent `X-Upload-Offset: 0` / `X-Upload-Length: 10000` headers.
+Use `*` for the total (`bytes 0-2999/*`) when the length is not known yet and
+declare it at completion.
+
+**Resume** after a dropped connection — query the session, read
+`positions[i].part.offset`, and PATCH the next block at that offset:
+
+```bash
+curl -s http://127.0.0.1:8080/uploads/up_x          # → part.offset = 3000
+curl -s -X PATCH …/positions/0/blocks \
+  -H 'content-range: bytes 3000-6999/10000' --data-binary @block-1.bin
+```
+
+Rules and guarantees:
+
+- A block is appended **only** when it starts at the acknowledged offset.
+  Anything else is `409 OFFSET_MISMATCH` (with `details.expected`), so a
+  stale writer can never overwrite or duplicate the confirmed prefix.
+- Re-sending a block whose bytes are already acknowledged is an
+  **idempotent no-op** (`"reused": true`, nothing written). This covers a
+  lost response on **every** block, **including the last one**: retried after
+  auto-finalisation, it still returns `200` and never appends twice.
+- Concurrent PATCHes at the same offset are serialised per position; exactly
+  one appends and the rest get the idempotent response.
+- When the final block reaches the declared length the whole part is
+  SHA-256 verified against the manifest pin and, on success, atomically
+  placed in `segments/` and the position confirmed. A mismatch returns
+  `422 DIGEST_MISMATCH` and leaves the part unconfirmed (discard it with
+  `DELETE …/part` and re-upload). **Half-finished parts are never published
+  or reusable by other sessions** — only complete, hash-verified segments
+  enter the content store.
+- If the total length was sent as `*`, finish explicitly:
+  `POST …/positions/:idx/complete` with `{"length": 10000}` (also idempotent).
+- Durability per block: bytes are written and `fsync`ed to
+  `parts/<uploadId>_<idx>`, *then* the offset is committed in a SQLite
+  transaction. A SIGKILL after the commit (but before the response) leaves
+  the prefix resumable; a SIGKILL mid-write leaves unacknowledged bytes that
+  startup reconciliation truncates back to the committed offset.
+
 ### 3.4 Publish (idempotent per session)
 
 ```bash
@@ -280,6 +347,10 @@ curl -s -X POST 'http://127.0.0.1:8080/gc'
 #   "freedBytes":20971520,
 #   "removed":[{"digest":"…","bytes":204800}, …],
 #   "durationMs":12, "finishedAt":… }
+#
+# Resumable-part reclaim is reported in the same object:
+#   "partsRemovedCount":1,"partsFreedBytes":3000,
+#   "partsRemoved":[{"uploadId":"up_abandoned","index":0,"bytes":3000}]
 
 curl -s -X POST 'http://127.0.0.1:8080/gc?dryRun=1'   # report only, unlink nothing
 curl -s http://127.0.0.1:8080/gc/last                 # last GC result
@@ -291,6 +362,15 @@ sessions) **union** digests covered by active download leases. The sweep is a
 pure recomputation over the directory and the durable root set, so it is
 **restartable**: a SIGKILL mid-sweep leaves some files; calling `POST /gc`
 again removes the remainder (already-unlinked files are simply absent).
+
+**Resumable-part reclaim.** In the same run the sweep visits `parts/`. A part
+file is kept only while its owning session is still **active**, so its
+acknowledged prefix stays resumable. Parts belonging to aborted or published
+sessions, and orphan files with no durable `parts` row, are unlinked and
+their rows deleted. Their digests were never confirmed, so they can never be
+published or reused — reclaiming them removes only genuine half-finished
+work. The result reports these separately in `partsRemoved` /
+`partsRemovedCount` / `partsFreedBytes`.
 
 Concurrency design:
 
@@ -311,15 +391,18 @@ Concurrency design:
 | Event | Durable ordering | Recovery after SIGKILL |
 | --- | --- | --- |
 | Segment upload | stream to `segments/tmp/…` → hash verify → fsync file → atomic rename to `segments/<digest>` → fsync directory → SQLite position commit (FULL synchronous) | Uncommitted position can be re-uploaded; renamed-but-uncommitted content is harmless and reused; `tmp/` is wiped on next start |
+| Resumable block | append to `parts/<uid>_<idx>` → fsync file → SQLite commit of new `parts.offset` | `GET /uploads/:id` reports the committed offset; the same block is simply re-PATCHed. Unacknowledged tail bytes (write landed, commit did not) are truncated on startup |
+| Part finalisation | hash verify full part → place in `segments/` → one txn confirming the position and deleting the `parts` row | Confirmed position survives; half-finished parts stay in `parts/` and are neither published nor reusable |
 | Position confirm | SQLite transaction upsert `positions.confirmed=1` + update upload timestamp | `GET /uploads/:id` shows the confirmed position; client continues with the rest |
 | Create session | txn inserts upload + all position rows + upload `refs` edges | Session and its manifest survive; all manifest digests remain GC roots |
 | Publish | one txn: insert version + version refs, delete upload refs, set `upload.status='published'` and `version_id` | Retry returns the persisted `versionId`; version is fully readable |
 | Delete version | one txn: tombstone + delete version refs | `410` after restart; in-flight downloads protected by leases |
-| GC | per-file synchronous recheck + unlink (no state DB writes needed) | Re-run `POST /gc`; idempotent and completes remaining cleanup |
+| GC | per-file synchronous recheck + unlink (segment sweep + abandoned-part sweep) | Re-run `POST /gc`; idempotent and completes remaining cleanup |
 
-The crash tests in `test/05-crash-recovery.test.ts` arm the exact injection
-points via environment variables; `fixtures/fault-demo.sh` runs the GC case as
-a visible shell walkthrough.
+The crash tests in `test/05-crash-recovery.test.ts` and
+`test/07-offset-crash-gc.test.ts` arm the exact injection points via
+environment variables; `fixtures/fault-demo.sh` runs the GC case as a visible
+shell walkthrough.
 
 ---
 
@@ -331,9 +414,9 @@ run-tests.sh            the one-command, ≤80s test entry point (npm test)
 tsconfig.json           strict TypeScript config (typecheck only; runtime strips types)
 src/
   index.ts              process entry: env, Store, HTTP server, signal handling
-  server.ts             routing + handlers + backpressure download pump + upload hashing
-  store.ts              SQLite schema/transactions/DTOs + content-addressed file operations
-  gc.ts                 DownloadLeases + restartable reference-based sweep
+  server.ts             routing + handlers + resumable block locks + download pump + hashing
+  store.ts              SQLite schema/transactions/DTOs + segment files + resumable part files
+  gc.ts                 DownloadLeases + restartable segment & abandoned-part sweep
   faults.ts             fault-injection config and SIGKILL helper
   digest.ts             SHA-256 + manifest validation
   http.ts               JSON/body helpers
@@ -345,6 +428,8 @@ test/
   03-publish-delete.test.ts
   04-concurrency-gc-download.test.ts
   05-crash-recovery.test.ts
+  06-byte-offset-resume.test.ts
+  07-offset-crash-gc.test.ts
 fixtures/
   seed-demo.ts          build the local ./data dataset
   make-garbage.ts       build deleted-version garbage for GC experiments

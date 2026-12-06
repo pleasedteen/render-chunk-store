@@ -203,6 +203,50 @@ export class Api {
   putPosition(uid: string, index: number, blob: Buffer) {
     return this.request('PUT', `/uploads/${encodeURIComponent(uid)}/positions/${index}`, { raw: blob });
   }
+  /**
+   * Byte-offset resumable block upload. `total` null renders Content-Range
+   * with "*" (length declared later via completePart); otherwise the declared
+   * total lets the server auto-finalise the segment on the final block.
+   */
+  patchBlock(
+    uid: string,
+    index: number,
+    block: Buffer,
+    offset: number,
+    total: number | null,
+  ): Promise<ApiResponse> {
+    const end = offset + block.length - 1;
+    const totalPart = total === null ? '*' : String(total);
+    return this.request(
+      'PATCH',
+      `/uploads/${encodeURIComponent(uid)}/positions/${index}/blocks`,
+      { raw: block, headers: { 'content-range': `bytes ${offset}-${end}/${totalPart}` } },
+    );
+  }
+  /** Block upload using the X-Upload-Offset / X-Upload-Length header variant. */
+  patchBlockHeaders(
+    uid: string,
+    index: number,
+    block: Buffer,
+    offset: number,
+    length: number | null,
+  ): Promise<ApiResponse> {
+    const headers: Record<string, string> = { 'x-upload-offset': String(offset) };
+    if (length !== null) headers['x-upload-length'] = String(length);
+    return this.request(
+      'PATCH',
+      `/uploads/${encodeURIComponent(uid)}/positions/${index}/blocks`,
+      { raw: block, headers },
+    );
+  }
+  completePart(uid: string, index: number, length?: number) {
+    return this.request('POST', `/uploads/${encodeURIComponent(uid)}/positions/${index}/complete`, {
+      body: length === undefined ? {} : { length },
+    });
+  }
+  discardPart(uid: string, index: number) {
+    return this.request('DELETE', `/uploads/${encodeURIComponent(uid)}/positions/${index}/part`);
+  }
   putSegment(digest: string, blob: Buffer) {
     return this.request('PUT', `/segments/${digest}`, { raw: blob });
   }
@@ -271,6 +315,36 @@ export function listSegmentDigests(dataDir: string): string[] {
 
 export function segmentFilePath(dataDir: string, digest: string): string {
   return join(dataDir, 'segments', digest);
+}
+
+/** Lists resumable part file names (uploadId_idx) currently on disk. */
+export function listPartFiles(dataDir: string): string[] {
+  const dir = join(dataDir, 'parts');
+  try {
+    return readdirSync(dir)
+      .filter((name) => /^[A-Za-z0-9_-]+_\d+$/.test(name))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export function partFilePath(dataDir: string, uploadId: string, index: number): string {
+  return join(dataDir, 'parts', `${uploadId}_${index}`);
+}
+
+/** Splits a buffer into `n` roughly-equal contiguous blocks. */
+export function splitBlocks(data: Buffer, n: number): Buffer[] {
+  const out: Buffer[] = [];
+  const base = Math.floor(data.length / n);
+  const extra = data.length % n;
+  let cursor = 0;
+  for (let i = 0; i < n; i++) {
+    const size = base + (i < extra ? 1 : 0);
+    out.push(data.subarray(cursor, cursor + size));
+    cursor += size;
+  }
+  return out;
 }
 
 /** White-box read of the upload's persisted version id after a crash. */

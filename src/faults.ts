@@ -10,6 +10,12 @@
  *       Kill the process right after that position's confirmation is
  *       durably committed to SQLite, before the HTTP response is sent.
  *
+ *   FAULT_CRASH_ON_BLOCK=<uploadId>:<index>
+ *       Kill the process right after one resumable PATCH block's byte offset
+ *       has been durably committed (part file fsynced + parts.offset update),
+ *       before the block response is sent. Mirrors a response lost to a
+ *       hard kill mid-upload; the client retries the same offset.
+ *
  *   FAULT_CRASH_ON_PUBLISH=<uploadId>
  *       Kill right after the publish transaction (version + refs + upload
  *       state) commits, before the publish response is sent.
@@ -29,6 +35,7 @@
 
 export interface FaultConfig {
   confirmCrash: string | null;
+  blockCrash: string | null;
   publishCrash: string | null;
   gcCrashAfter: number | null;
   downloadThrottleMs: number;
@@ -43,6 +50,7 @@ export function loadFaultConfig(env: NodeJS.ProcessEnv = process.env): FaultConf
   };
   return {
     confirmCrash: env.FAULT_CRASH_ON_CONFIRM?.trim() || null,
+    blockCrash: env.FAULT_CRASH_ON_BLOCK?.trim() || null,
     publishCrash: env.FAULT_CRASH_ON_PUBLISH?.trim() || null,
     gcCrashAfter: num(env.FAULT_GC_CRASH_AFTER),
     downloadThrottleMs: num(env.DOWNLOAD_THROTTLE_MS) ?? 0,
